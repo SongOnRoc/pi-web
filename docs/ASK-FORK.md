@@ -46,9 +46,14 @@ runs `npm run build` before `npm pack`.
 
 `ask_user_question` is one of Pi Web's built-in extensions, so **Settings ›
 Plugins** lists it under *Built-in tools* beside the packages and switches it
-with `-builtin:ask-question` in the `extensions` list of
-`settings.json` (global) or `.pi/settings.json` (a trusted project, which
-overrides the global switch there).
+with `-builtin:ask-question` in the `extensions` list of the global
+`settings.json`.
+
+The panel writes the global switch only. A trusted project's own
+`.pi/settings.json` can override it by hand, and the panel then marks the row
+*project on* / *project off* and keeps showing the global value its switch
+writes; use that file to change the override, since one switch cannot mean two
+lists.
 
 Off means the extension's factory never runs, so the tool is never registered
 and the model does not see it: it cannot call it, and the system prompt carries

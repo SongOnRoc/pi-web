@@ -922,22 +922,33 @@ export function PluginsConfig({
                     <div className="config-sidebar-group">
                       <ConfigSidebarGroupLabel>{t("plugins.builtins")}</ConfigSidebarGroupLabel>
                       {builtins.map((builtin) => {
-                        const overridden = builtin.global !== undefined
+                        // The panel manages the global switch only. A trusted
+                        // project's own list can still override it by hand, so
+                        // say when it does rather than showing a switch that
+                        // would write the global value beside a project one.
+                        const globalEnabled = builtin.global?.enabled ?? builtin.enabled;
+                        const projectOverride = builtin.global !== undefined
                           && builtin.global.enabled !== builtin.enabled;
                         return (
                           <div key={builtin.name} className="plugins-builtin-row">
-                            <ConfigStatusDot active={builtin.enabled} />
-                            <ConfigSidebarText className={`is-grow${builtin.enabled ? "" : " is-muted"}`}>
+                            <ConfigStatusDot active={globalEnabled} />
+                            <ConfigSidebarText className={`is-grow${globalEnabled ? "" : " is-muted"}`}>
                               {t(`plugins.builtin.${builtin.name}`)}
                             </ConfigSidebarText>
-                            {overridden && (
-                              <span className="plugins-builtin-scope">{t("plugins.builtinProjectOverride")}</span>
+                            {projectOverride && (
+                              <span
+                                className="plugins-builtin-scope"
+                                title={t("plugins.builtinProjectOverrideHint")}
+                              >
+                                {builtin.enabled
+                                  ? t("plugins.builtinProjectOn")
+                                  : t("plugins.builtinProjectOff")}
+                              </span>
                             )}
                             <ConfigSwitch
                               size="small"
-                              checked={builtin.enabled}
+                              checked={globalEnabled}
                               loading={busyKey === `builtin:${builtin.name}`}
-                              disabled={!projectResourcesLoaded && !builtin.enabled}
                               label={t(`plugins.builtin.${builtin.name}`)}
                               describedBy={`plugins-builtin-${builtin.name}-description`}
                               onChange={(enabled) => void toggleBuiltin(builtin.name, enabled, "global")}
