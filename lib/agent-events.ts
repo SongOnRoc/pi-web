@@ -119,6 +119,9 @@ export type PiWebAgentEvent =
   /** The output tail of a running `!` command. */
   | { type: "bash_output"; command: string; output: string }
   | { type: "editor_paste"; text: string }
+  /** The lines of an extension's `ctx.ui.setFooter()` / `setHeader()` component; `null` once it is gone. */
+  | { type: "extension_footer"; lines: string[] | null }
+  | { type: "extension_header"; lines: string[] | null }
   | { type: "extension_ui_closed"; id: string }
   /** A call `ask_user_question` is waiting on: the card drawn at the composer. */
   | { type: "ask_question_request"; toolCallId: string; request: AskQuestionRequest }
