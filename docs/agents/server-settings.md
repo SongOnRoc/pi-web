@@ -1,5 +1,7 @@
 # Settings › Server and the launch settings file
 
+Files: `app/api/launch-settings/**`, `bin/launch-settings.js`, `lib/launch-settings.ts`, `bin/pi-web-options.js`, `bin/pi-web.js`, `components/ServerConfig.tsx`, `lib/settings-navigation.ts`.
+
 ## The file
 
 Settings › Server edits `<agent-dir>/pi-web-launch.json`, beside pi's own files. `bin/launch-settings.js` defines every field once (`LAUNCH_SETTING_FIELDS`): its kind, the environment variable it stands in for, and its default. The launcher (`bin/pi-web.js`) requires that module directly, and `lib/launch-settings.ts` loads it through `createRequire` for the route, so a field the panel offers is a field the launcher understands. Add a setting there once, not in both places.
