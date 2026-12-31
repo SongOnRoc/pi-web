@@ -7,6 +7,62 @@ import { join } from "node:path";
 
 const FORBIDDEN_COMMANDS = new Set(["prompt", "steer", "follow_up", "fork", "fork_branch", "clone", "new_session"]);
 
+export async function checkSearchKeys(page, a, b, sessions) {
+  const toggle = page.locator('[aria-controls="session-search-input"]');
+  const input = page.locator("#session-search-input");
+  const hits = page.locator("#session-search-results button");
+  const route = "**/api/sessions/search?*";
+  // Selecting a hit also loads its project. Keep the real catalogue rows for
+  // both selectable fixtures; only pad the list to exercise scrolling.
+  const first = sessions.find((session) => session.id === a.id);
+  const second = sessions.find((session) => session.id === b.id);
+  assert.ok(first && second, "both navigation fixtures are listed");
+  const rows = Array.from({ length: 30 }, (_, index) => ({
+    session: index === 0 ? first : index === 1 ? second : { ...first, id: `extra-${index}`, name: `Match ${index}` },
+    before: "before ", match: "needle", after: " after", blockIndex: 0,
+  }));
+  const reply = (request) => request.fulfill({ json: { results: rows, truncated: true } });
+  await page.route(route, reply);
+  try {
+    await toggle.click();
+    await input.fill("needle");
+    await hits.last().waitFor();
+    const focused = (locator) => locator.evaluate((el) => document.activeElement === el);
+    assert.ok(await focused(input), "results must not steal focus");
+    await input.dispatchEvent("keydown", { key: "ArrowDown", isComposing: true });
+    await input.press("Shift+ArrowUp");
+    assert.ok(await focused(input), "composition and selection stay in the field");
+    await input.press("ArrowDown");
+    assert.ok(await focused(hits.first()));
+    await page.keyboard.press("End");
+    assert.ok(await focused(hits.last()));
+    assert.ok(await hits.last().evaluate((el) => el.getBoundingClientRect().bottom <= el.parentElement.getBoundingClientRect().bottom + 1));
+    await page.keyboard.press("Home");
+    await page.keyboard.press("ArrowUp");
+    assert.ok(await focused(input));
+    await input.press("ArrowUp");
+    assert.ok(await focused(hits.last()));
+    await page.keyboard.press("Escape");
+    assert.ok(await focused(input));
+    assert.equal(await input.inputValue(), "needle");
+    await input.press("Escape");
+    assert.equal(await input.inputValue(), "");
+    // The same query shows its old rows for a moment before it is searched again.
+    const searched = page.waitForResponse(route);
+    await input.fill("needle");
+    await searched;
+    await hits.first().waitFor();
+    await input.press("ArrowDown");
+    await page.keyboard.press("ArrowDown");
+    assert.ok(await focused(hits.nth(1)));
+    await page.keyboard.press("Enter");
+    await page.waitForFunction((id) => new URLSearchParams(location.search).get("session") === id, b.id);
+    if (await input.isVisible()) await toggle.click();
+  } finally {
+    await page.unroute(route, reply);
+  }
+}
+
 export async function checkSessionNavigation({ browser, base, artifacts, a, b, api, deleteSession }) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US" });
   await context.tracing.start({ screenshots: true, snapshots: true });
@@ -37,7 +93,8 @@ export async function checkSessionNavigation({ browser, base, artifacts, a, b, a
   page.setDefaultTimeout(30_000);
   watch(page);
   const sessionIds = async () => (await api("/api/sessions")).sessions.map((session) => session.id).sort();
-  const initialIds = await sessionIds();
+  const { sessions } = await api("/api/sessions");
+  const initialIds = sessions.map((session) => session.id).sort();
 
   const panel = (target) => target.locator("#session-sidebar-panel-sessions");
   const row = (target, id, where = "group") => panel(target).locator(`[data-row-key="session:${where}:${id}"]`);
@@ -106,6 +163,10 @@ export async function checkSessionNavigation({ browser, base, artifacts, a, b, a
   try {
     await page.goto(`${base}/?session=${a.id}`, { waitUntil: "domcontentloaded" });
     await expectShows(page, a.id);
+    await checkSearchKeys(page, a, b, sessions);
+    await expectShows(page, b.id);
+    await link(page, a.id).click();
+    await expectShows(page, a.id);
     for (const id of [a.id, b.id]) {
       assert.equal(await link(page, id).getAttribute("href"), `?session=${id}`);
       assert.equal(await link(page, id).getAttribute("target"), null);
@@ -146,9 +207,9 @@ export async function checkSessionNavigation({ browser, base, artifacts, a, b, a
     await menu.waitFor();
     const items = (await menu.getByRole("menuitem").allInnerTexts()).map((text) => text.split("\n")[0].trim());
     // After the actions that manage the session, beside Insert into chat (which
-    // only adds a chip), just before Delete; never first (it would take the focus).
-    assert.deepEqual(items.slice(-3), ["Insert into chat", "Open in new tab", "Delete…"], `menu items: ${items.join(" | ")}`);
-    assert.equal(items[items.length - 4], "Archive", `menu items: ${items.join(" | ")}`);
+    // only adds a chip) and Copy session ID, just before Delete; never first (it would take the focus).
+    assert.deepEqual(items.slice(-4), ["Insert into chat", "Copy session ID", "Open in new tab", "Delete…"], `menu items: ${items.join(" | ")}`);
+    assert.equal(items[items.length - 5], "Archive", `menu items: ${items.join(" | ")}`);
     let tab = await newTab(() => menu.getByRole("menuitem", { name: /^Open in new tab/ }).click());
     await expectShows(tab, b.id);
     await expectShows(page, a.id);
@@ -161,6 +222,25 @@ export async function checkSessionNavigation({ browser, base, artifacts, a, b, a
     await expectShows(tab, b.id);
     await expectShows(page, a.id);
     console.log("PASS: right-click and ⋯ menus open the clicked row's session in a new tab (click and T)");
+
+    // Copy session ID copies the clicked row's id, not the open session's, and opens nothing.
+    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(base).origin });
+    await row(page, b.id).click({ button: "right" });
+    await menu.getByRole("menuitem", { name: /^Copy session ID/ }).click();
+    await page.locator(".sidebar-toast").getByText("Copied", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), b.id);
+    await expectShows(page, a.id);
+    console.log("PASS: the row menu copies the clicked row's session ID without opening it");
+
+    // A project's header opens its ⋯ menu the same way, and stays as it was.
+    const groupHeader = panel(page).locator(".session-tree-group").first();
+    const groupToggle = groupHeader.locator(".session-tree-group-toggle");
+    const wasExpanded = await groupToggle.getAttribute("aria-expanded");
+    await groupToggle.click({ button: "right" });
+    await page.getByRole("menuitem", { name: /^Archive all sessions/ }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("menu").waitFor({ state: "detached" });
+    assert.equal(await groupToggle.getAttribute("aria-expanded"), wasExpanded, "a right-click must not fold the project");
 
     // Each tab keeps its own session through a reload, and an explicit
     // ?session= wins over the other tab's memory. The original tab reloads
@@ -198,6 +278,10 @@ export async function checkSessionNavigation({ browser, base, artifacts, a, b, a
     await panel(page).locator('[data-row-key="footer-archived"] button').click();
     await link(page, b.id, "archive").waitFor();
     assert.equal(await link(page, b.id, "archive").getAttribute("href"), `?session=${b.id}`);
+    await panel(page).locator(".session-tree-archive-group").first().click({ button: "right" });
+    await page.getByRole("menuitem", { name: /^Restore all/ }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("menu").waitFor({ state: "detached" });
     tab = await newTab(() => link(page, b.id, "archive").click({ modifiers: ["ControlOrMeta"] }));
     await expectShows(tab, b.id, { archived: true });
     await tab.close();

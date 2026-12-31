@@ -120,6 +120,75 @@ async function connectIdle(state, extra = {}) {
   state.hook.flush();
 }
 
+test("a disconnect notice spans retries and clears on connected, not on the next attempt", async () => {
+  const state = await setup();
+  try {
+    await connectIdle(state);
+    for (let i = 0; i < 3; i++) {
+      state.open()[0].onerror(new Event("error"));
+      state.hook.flush();
+      await state.tick(999);
+      assert.equal(state.hook.result.showReconnectNotice, false);
+      await state.tick(1);
+    }
+    assert.equal(state.open().length, 1);
+    assert.equal(state.hook.result.showReconnectNotice, true);
+    await connectIdle(state);
+    assert.equal(state.hook.result.showReconnectNotice, false);
+  } finally {
+    await teardown(state);
+  }
+});
+
+test("the notice waits three fresh seconds after returning from a hidden tab", async () => {
+  const state = await setup();
+  try {
+    await connectIdle(state);
+    state.open()[0].onerror(new Event("error"));
+    state.hook.flush();
+    await state.tick(2_000);
+    state.hide();
+    await state.tick(5_000);
+    assert.equal(state.hook.result.showReconnectNotice, false);
+    setVisibility("visible");
+    await state.tick(2_999);
+    assert.equal(state.hook.result.showReconnectNotice, false);
+    await state.tick(1);
+    assert.equal(state.hook.result.showReconnectNotice, true);
+    state.hide();
+    state.hook.flush();
+    assert.equal(state.hook.result.showReconnectNotice, false);
+    setVisibility("visible");
+    await state.tick(1);
+    assert.equal(state.hook.result.showReconnectNotice, false);
+    await connectIdle(state);
+    await state.tick(3_000);
+    assert.equal(state.hook.result.showReconnectNotice, false);
+  } finally {
+    await teardown(state);
+  }
+});
+
+for (const type of ["startup_error", "session_ended"]) {
+  test(`the reconnect notice clears on ${type}`, async () => {
+    const state = await setup();
+    try {
+      await connectIdle(state);
+      state.open()[0].onerror(new Event("error"));
+      state.hook.flush();
+      await state.tick(3_000);
+      assert.equal(state.hook.result.showReconnectNotice, true);
+      state.open()[0].emit({ type, sessionId: "s1", errorMessage: "terminal" });
+      await state.tick(0);
+      assert.equal(state.hook.result.showReconnectNotice, false);
+      await state.tick(3_000);
+      assert.equal(state.hook.result.showReconnectNotice, false);
+    } finally {
+      await teardown(state);
+    }
+  });
+}
+
 test("a page hidden past the grace closes the idle stream and its return reopens it", async () => {
   const state = await setup();
   try {
@@ -437,7 +506,7 @@ test("the debug reader asks nothing and opens nothing, however often it reads", 
     const pageId = peekPageId();
     assert.match(pageId, /^[\w-]+$/);
     assert.equal(snapshot.pageId, pageId);
-    assert.equal(state.sources[0].url, `/api/agent/s1/events?holder=${encodeURIComponent(pageId)}&outputDeltas=1`, "the stream is labelled with the page's id");
+    assert.equal(state.sources[0].url, `/api/agent/s1/events?holder=${encodeURIComponent(pageId)}&outputDeltas=1&deferImages=1`, "the stream is labelled with the page's id");
     assert.ok(state.requests.includes("/api/agent/s1/lease"), "the lease request carries no page id");
     assert.ok(!state.requests.some((url) => url.startsWith("/api/agent/s1/lease?")));
     // A Fast Refresh evaluates the module again; the page, and its open stream, keep their id.

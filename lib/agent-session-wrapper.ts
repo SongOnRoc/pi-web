@@ -15,6 +15,7 @@ import { invalidateModelsCache } from "./models-cache";
 import { invalidateModelRuntimeWithExtensions } from "./model-runtime";
 import { findDeferredModel } from "./deferred-provider-models";
 import { isBlockingExtensionUiRequest } from "./extension-ui-queue";
+import { liveOutputPreview } from "./message-display";
 import { createProjectCommandBashOperations } from "./project-command-env";
 import {
   cacheSessionPath,
@@ -28,13 +29,15 @@ import {
 } from "./session-reader";
 import { expandSessionReferences, resolveSessionReferenceForSend } from "./session-reference";
 import { computeLiveSessionTotalActiveMs } from "./session-timing";
+import { memoBySessionState } from "./session-entry-fold";
 import { getProjectTrustStatus } from "./project-trust";
 import { hasActiveSessionLivenessProvider } from "./session-liveness";
 import type { SlashCommandInfo } from "@earendil-works/pi-coding-agent";
 import type { AgentSessionLike, ExtensionUiContextLike, NavigateTreeOptions, ToolInfo } from "./pi-types";
-import type { BlockingExtensionUiRequest, ExtensionUiRequest, ExtensionUiResponse, SessionMessageEntry } from "./types";
+import type { BlockingExtensionUiRequest, ExtensionUiRequest, ExtensionUiResponse, NestedToolCall, SessionMessageEntry } from "./types";
 import { WebPluginHost } from "./web-plugins";
 import { readSubagentSessionResources, SUBAGENT_CONTROL_TOOL_NAMES } from "./subagents";
+import type { SubagentActiveTool } from "./subagent-progress";
 import { hasSideMetadata } from "./side-session";
 import { SIDE_SESSION_NAME, sideChatNameFrom } from "./session-family";
 import { getLiveSubagentStatus, hasUnsettledSubagentRun } from "./subagent-runtime";
@@ -44,9 +47,10 @@ import type { DebugMcpHost, DebugWrapperSnapshot } from "./debug-types";
 import { mcpPromptPreparation, type McpCommandCandidate } from "./mcp-command";
 import { isNestedToolExecutionEvent, liveToolExecutionEvent, parallelToolCallIds } from "./agent-event-wire";
 import { collectStartupIssues, extensionErrorMessage, limitStartupNotices, type StartupIssue } from "./startup-issues";
-import { collectLiveAssistantNotices, readNoticeSettings, shownNotices, withSessionPrices } from "./transcript-notices-server";
+import { collectLiveSessionNotices, readNoticeSettings, shownNotices } from "./transcript-notices-server";
 import { readSessionToolSelection } from "./session-tool-selection";
 import { isThinkingLevel } from "./thinking-levels";
+import type { CustomUiInput } from "./custom-ui-input";
 import { ExtensionUiHost } from "./extension-ui-host";
 import { recordSessionClosed } from "./rpc-session-lifecycle";
 import {
@@ -55,6 +59,7 @@ import {
 } from "./ask-question-extension";
 import { AskQuestionRuntime } from "./ask-question-runtime";
 import type { AskQuestionReply } from "./ask-question";
+import { isRecord } from "./is-record";
 
 // AgentSessionWrapper: one pi AgentSession as pi-web runs it (commands, events,
 // extension UI, idle shutdown). lib/rpc-manager.ts keeps the registry of live
@@ -205,7 +210,7 @@ export function chatOnlyExtensionModelError(provider: string, modelId: string): 
 
 export const MCP_WAIT_STOPPED_MESSAGE = "Stopped while MCP servers were connecting; the message was not sent.";
 
-/** A running `!` command's output tail sent to the page (UTF-16 units), and how often (createBashOutputSnapshots). */
+/** A running `!` command's output tail kept for the page (UTF-16 units), and how often its last lines go out (createBashOutputSnapshots). */
 const BASH_OUTPUT_TAIL_CHARS = 16 * 1024;
 const BASH_OUTPUT_INTERVAL_MS = 150;
 
@@ -300,8 +305,10 @@ const COMMAND_RULES: Readonly<Record<string, CommandRule>> = {
   extension_ui_input: { readOnly: true },
   extension_ui_resize: { readOnly: true },
   extension_footer_resize: { readOnly: true },
+  dismiss_editor_suggestion: { readOnly: true },
   custom_ui_result: { readOnly: true },
   custom_ui_message: { readOnly: true },
+  custom_ui_inputs: { readOnly: true },
   fork: { copiesSession: true },
   clone: { copiesSession: true },
 };
@@ -396,14 +403,20 @@ interface ActiveToolEvents {
   update?: SdkEvent<"tool_execution_update">;
 }
 
+const contextUsageBySession = new WeakMap<object, { key: readonly unknown[]; value: ReturnType<AgentSessionLike["getContextUsage"]> }>();
+
 export class AgentSessionWrapper {
   // A Set, not an array: an SSE stream unsubscribes from inside emit() when it
   // closes on session_shutdown, and splicing an array mid-iteration made the
   // next stream miss that same event.
   private listeners = new Set<EventListener>();
   private activeToolEvents = new Map<string, ActiveToolEvents>();
+  /** The running calls another tool made (`ctx.executeTool()`), for a web card's claim (ADR 0008). */
+  private nestedToolCalls = new Map<string, NestedToolCall>();
   private completedToolEvents = new Map<string, SdkEvent<"tool_execution_end">>();
   private pendingParallelToolCalls = new Set<string>();
+  /** Where this wrapper's `!` commands spilled their output: pi holds one run beside a run until the run settles, while its card already links the file. */
+  private readonly bashOutputPaths = new Set<string>();
   /** Extension dialogs, custom UIs, widgets, statuses and web cards (`lib/extension-ui-host.ts`). */
   readonly ui: ExtensionUiHost;
   /**
@@ -515,12 +528,15 @@ export class AgentSessionWrapper {
         return new Set(models.map((model) => model.provider)).size;
       },
       emit: (event) => this.emitPiWeb(event),
+      isWatched: () => this.listeners.size > 0,
       isAlive: () => this._alive,
       getAllTools: () => this.inner.getAllTools(),
+      extensionPaths: () => (this.inner.resourceLoader?.getExtensions?.()?.extensions ?? []).map(({ path }) => path),
       toolNameOfCall: (toolCallId) => {
         const toolName = (this.activeToolEvents.get(toolCallId)?.start as { toolName?: unknown } | undefined)?.toolName;
         return typeof toolName === "string" ? toolName : undefined;
       },
+      nestedToolCall: (toolCallId) => this.nestedToolCalls.get(toolCallId),
       commandScope: () => {
         const scope = commandPromptScope.getStore();
         return scope?.wrapper === this ? scope : undefined;
@@ -617,6 +633,11 @@ export class AgentSessionWrapper {
     return this.inner.isStreaming;
   }
 
+  /** Whether a `!` command run through this wrapper spilled its output to `filePath`. */
+  hasBashOutputPath(filePath: string): boolean {
+    return this.bashOutputPaths.has(filePath);
+  }
+
   /**
    * False from the moment shutdown() or destroy() begins, not only once the SDK
    * session is disposed: extensions may take up to the shutdown deadline to
@@ -633,9 +654,9 @@ export class AgentSessionWrapper {
 
   /**
    * A running `!` command's output for the page, as pi's TUI draws it while it runs:
-   * the tail (`BASH_OUTPUT_TAIL_CHARS`) at most every `BASH_OUTPUT_INTERVAL_MS`, as
-   * `bash_output` snapshots a later one replaces, never pi's per-chunk deltas, which a
-   * command printing megabytes would pile up in a slow stream.
+   * the lines the page shows (`liveOutputPreview()` of the last `BASH_OUTPUT_TAIL_CHARS`) at
+   * most every `BASH_OUTPUT_INTERVAL_MS`, as `bash_output` snapshots a later one replaces,
+   * never pi's per-chunk deltas, which a command printing megabytes would pile up in a slow stream.
    */
   private createBashOutputSnapshots(command: string): { onChunk: (chunk: string) => void; stop: () => void } {
     let tail = "";
@@ -648,7 +669,7 @@ export class AgentSessionWrapper {
         if (timer) return;
         timer = setTimeout(() => {
           timer = null;
-          this.emitPiWeb({ type: "bash_output", command, output: tail });
+          this.emitPiWeb({ type: "bash_output", command, output: liveOutputPreview(tail) });
         }, BASH_OUTPUT_INTERVAL_MS);
       },
       stop: () => {
@@ -777,6 +798,15 @@ export class AgentSessionWrapper {
     };
   }
 
+  /** The tool calls running now, for a subagent's progress (#2359); one inside a codemode script belongs to its script. */
+  getActiveTools(): SubagentActiveTool[] {
+    return [...this.activeToolEvents.values()].map(({ start, startedAt }) => ({
+      toolName: String(start.toolName),
+      args: start.args,
+      elapsedMs: performance.now() - startedAt,
+    }));
+  }
+
   /** The MCP host's state for the debug panel; null without a host (Chat only, MCP unavailable). */
   getMcpDebugSnapshot(): DebugMcpHost | null {
     return this.mcpHost?.debugSnapshot?.() ?? null;
@@ -799,6 +829,7 @@ export class AgentSessionWrapper {
         invalidateSessionListCache();
         // Every tool call of the run has finished; nothing is left to replay.
         this.activeToolEvents.clear();
+        this.nestedToolCalls.clear();
         this.completedToolEvents.clear();
         this.pendingParallelToolCalls.clear();
       }
@@ -821,7 +852,7 @@ export class AgentSessionWrapper {
           : liveEvent.type === "agent_settled" ? this.withSubagentsActive(this.withRunFailed(liveEvent))
             : liveEvent,
       );
-      if (event.type === "message_end") this.announceUserMessageEntry(event.message);
+      if (event.type === "message_end") this.announceMessageEntry(event.message);
       if (event.type === "agent_settled") this.notifyAgentRunCompleteIfIdle();
       this.checkExtensionShutdown();
     });
@@ -834,19 +865,23 @@ export class AgentSessionWrapper {
    * same synchronous step, and announces the id to no one; the chat's "New session" on that
    * message needs it before the run's end reads the file (#1746). The entry holds the very
    * message object the event carried. `timestamp` is the message's, for the page to match it.
+   * `tool_result_entry` does the same for a tool result with images: a page that left their
+   * data off its stream loads them by this id.
    */
-  private announceUserMessageEntry(message: unknown): void {
-    if (this.listeners.size === 0 || (message as { role?: unknown } | undefined)?.role !== "user") return;
+  private announceMessageEntry(message: unknown): void {
+    if (this.listeners.size === 0 || !isRecord(message)) return;
+    const { role, toolCallId, content } = message;
+    const imageResult = role === "toolResult" && typeof toolCallId === "string"
+      && Array.isArray(content) && content.some((block) => isRecord(block) && block.type === "image");
+    if (role !== "user" && !imageResult) return;
     queueMicrotask(() => {
-      const branch = this.inner.sessionManager.getBranch();
-      for (let i = branch.length - 1; i >= 0; i--) {
-        const entry = branch[i];
+      // From the leaf, where pi has just appended it: the whole branch is as long as the session.
+      const manager = this.inner.sessionManager;
+      for (let entry = manager.getLeafEntry(); entry; entry = entry.parentId ? manager.getEntry(entry.parentId) : undefined) {
         if (entry.type !== "message" || (entry as SessionMessageEntry).message !== message) continue;
-        this.emitPiWeb({
-          type: "user_message_entry",
-          entryId: entry.id,
-          timestamp: (message as { timestamp?: unknown }).timestamp,
-        });
+        this.emitPiWeb(imageResult
+          ? { type: "tool_result_entry", entryId: entry.id, toolCallId }
+          : { type: "user_message_entry", entryId: entry.id, timestamp: message.timestamp });
         return;
       }
     });
@@ -865,13 +900,7 @@ export class AgentSessionWrapper {
       const settings = readNoticeSettings(manager.getCwd());
       // The only two kinds a reply carries.
       if (!settings.cacheMisses && !settings.reasoningDrops) return event;
-      const entries = manager.getEntries();
-      const notices = shownNotices(collectLiveAssistantNotices(
-        entries,
-        manager.getBranch(),
-        message,
-        withSessionPrices(entries, this.inner.modelRuntime),
-      ), settings);
+      const notices = shownNotices(collectLiveSessionNotices(manager, message, this.inner.modelRuntime), settings);
       return notices.length > 0 ? { ...event, transcriptNotices: notices } : event;
     } catch (error) {
       console.warn("[pi-web] transcript notices failed:", error instanceof Error ? error.message : error);
@@ -897,7 +926,12 @@ export class AgentSessionWrapper {
     }
     if (event.type !== "tool_execution_start" && event.type !== "tool_execution_update" && event.type !== "tool_execution_end") return;
     const toolCallId = event.toolCallId;
-    if (typeof toolCallId !== "string" || isNestedToolExecutionEvent(event)) return;
+    if (typeof toolCallId !== "string") return;
+    if (isNestedToolExecutionEvent(event)) {
+      if (event.type === "tool_execution_start") this.nestedToolCalls.set(toolCallId, { name: event.toolName, args: event.args });
+      else if (event.type === "tool_execution_end") this.nestedToolCalls.delete(toolCallId);
+      return;
+    }
     if (event.type === "tool_execution_start") {
       this.activeToolEvents.set(toolCallId, { start: event, startedAt: performance.now() });
     } else if (event.type === "tool_execution_update") {
@@ -1533,9 +1567,9 @@ export class AgentSessionWrapper {
     cacheSessionPath(this.inner.sessionId, sessionFile);
   }
 
-  /** What an opening event stream sends right after `connected`: the footer and header there are now. */
-  extensionFrameEvents(): ServerAgentEvent[] {
-    return this.ui.extensionFrameEvents();
+  /** What an opening event stream sends right after `connected`: the extensions' footer, header, status items and widgets there are now. */
+  extensionDisplayEvents(): ServerAgentEvent[] {
+    return this.ui.extensionDisplayEvents();
   }
 
   onEvent(listener: EventListener): () => void {
@@ -1543,6 +1577,8 @@ export class AgentSessionWrapper {
       listener({ type: "session_ended", sessionId: this.sessionId });
       return () => {};
     }
+    // Before the listener joins: lines a skipped draw reports now went to no one before.
+    this.ui.renderStaleExtensionFrames();
     this.listeners.add(listener);
     if (this.replacedBy) listener({ type: "session_replaced", sessionId: this.sessionId, newSessionId: this.replacedBy });
     for (const event of this.ui.pendingUiRequests.values()) listener(event);
@@ -1929,13 +1965,20 @@ export class AgentSessionWrapper {
         return null;
       }
 
-      case "extension_ui_input": {
-        this.ui.handleExtensionUiInput(command.id as string, command.data as string);
+      case "extension_ui_input":
+      case "custom_ui_message":
+      case "custom_ui_result": {
+        this.ui.takeCustomUiInput(command as CustomUiInput);
+        return null;
+      }
+
+      case "custom_ui_inputs": {
+        for (const input of command.inputs as CustomUiInput[]) this.ui.takeCustomUiInput(input);
         return null;
       }
 
       case "extension_ui_resize": {
-        this.ui.resizeCustomUi(command.id, command.columns);
+        this.ui.resizeCustomUi(command.id, command.columns, command.rows);
         return null;
       }
 
@@ -1944,13 +1987,8 @@ export class AgentSessionWrapper {
         return null;
       }
 
-      case "custom_ui_result": {
-        this.ui.settleClaimedCustomUi(command.id, command.value);
-        return null;
-      }
-
-      case "custom_ui_message": {
-        this.ui.sendWebCardMessage(command.id, command.message);
+      case "dismiss_editor_suggestion": {
+        this.ui.dismissEditorSuggestion(command.text);
         return null;
       }
 
@@ -2191,7 +2229,16 @@ export class AgentSessionWrapper {
   /** `get_state`: the session's state for the page. */
   private async runGetState(): Promise<unknown> {
     const model = this.inner.model;
-    const contextUsage = this.inner.getContextUsage();
+    // pi projects and estimates the whole branch for it (4 ms at 20k entries, 19 ms at 60k), and
+    // this read runs on every poll and after every model step. It reads only the entries, the leaf
+    // and the model whose limits apply (pi's `_limitsModel()`: the routed one, else `model`).
+    const limitsModel = this.inner.routedModel?.model ?? model;
+    const contextUsage = memoBySessionState(
+      this.inner.sessionManager,
+      contextUsageBySession,
+      [limitsModel, limitsModel?.contextWindow],
+      () => this.inner.getContextUsage(),
+    );
     return {
       sessionId: this.inner.sessionId,
       sessionFile: this.inner.sessionFile ?? "",
@@ -2226,6 +2273,7 @@ export class AgentSessionWrapper {
       extensionWidgets: this.ui.getExtensionWidgets(),
       extensionFooter: this.ui.getExtensionFooter(),
       extensionHeader: this.ui.getExtensionHeader(),
+      editorSuggestion: this.ui.getEditorSuggestion(),
     };
   }
 
@@ -2311,7 +2359,8 @@ export class AgentSessionWrapper {
     const forkedPath = sourceManager.createBranchedSession(entryId);
     if (!forkedPath) throw new Error("Failed to create forked session");
 
-    const newSessionId = SessionManager.open(forkedPath, sessionDir).getSessionId();
+    // The manager that wrote the copy is on it now; opening the file again would parse all of it for the id.
+    const newSessionId = sourceManager.getSessionId();
     cacheSessionPath(newSessionId, forkedPath);
     invalidateSessionListCache();
     return { cancelled: false, newSessionId };
@@ -2347,7 +2396,8 @@ export class AgentSessionWrapper {
       const clonedPath = sourceManager.createBranchedSession(leafId);
       if (!clonedPath || !existsSync(clonedPath)) throw new Error("Failed to clone current session branch");
 
-      const newSessionId = SessionManager.open(clonedPath, sessionDir).getSessionId();
+      // As fork_branch: the manager that wrote the copy knows its id.
+      const newSessionId = sourceManager.getSessionId();
       cacheSessionPath(newSessionId, clonedPath);
       invalidateSessionListCache();
       await this.shutdownAfterSessionReplacement("clone");
@@ -2365,7 +2415,7 @@ export class AgentSessionWrapper {
     this.ui.renewExtensionUiStop();
     const activeToolNames = this.inner.getActiveToolNames();
     await this.waitForExtensionsBound();
-    this.ui.extensionStatuses.clear();
+    this.ui.resetExtensionStatusesForReload();
     this.ui.resetExtensionWidgetsForReload();
     this.ui.resetExtensionFrames();
     this.syncProjectTrust();
@@ -2426,6 +2476,7 @@ export class AgentSessionWrapper {
           }),
         });
       }
+      if (result.fullOutputPath) this.bashOutputPaths.add(result.fullOutputPath);
       this.persistBashOnlySession();
       return result;
     } finally {
@@ -2471,6 +2522,7 @@ export class AgentSessionWrapper {
     this.ui.pendingUiResponses.clear();
     this.ui.pendingUiRequests.clear();
     this.activeToolEvents.clear();
+    this.nestedToolCalls.clear();
     this.completedToolEvents.clear();
     this.pendingParallelToolCalls.clear();
     this.ui.clearExtensionWidgets(false);
@@ -2722,7 +2774,7 @@ export class AgentSessionWrapper {
           });
           return;
         }
-        this.ui.extensionStatuses.clear();
+        this.ui.resetExtensionStatusesForReload();
         this.ui.resetExtensionWidgetsForReload();
         this.ui.resetExtensionFrames();
         this.syncProjectTrust();
@@ -2758,13 +2810,17 @@ export class AgentSessionWrapper {
   }
 
   /**
-   * pi's TUI lists `[Extension issues]` again after `/reload`: an edited extension that broke says
-   * so to every stream on the session, and they replace the startup notices later streams get.
+   * pi's TUI lists `[Prompt conflicts]` and `[Extension issues]` again after `/reload`: an edited
+   * template or extension that broke says so to every stream on the session, and they replace the
+   * startup notices later streams get.
    */
   private reportReloadIssues(): void {
     let issues: StartupIssue[];
     try {
-      issues = collectStartupIssues({ extensions: this.inner.resourceLoader?.getExtensions?.() });
+      issues = collectStartupIssues({
+        extensions: this.inner.resourceLoader?.getExtensions?.(),
+        prompts: this.inner.resourceLoader?.getPrompts?.(),
+      });
     } catch {
       return; // The reload itself went through; its report is best effort.
     }

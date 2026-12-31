@@ -1,6 +1,8 @@
 "use strict";
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
+const { isIPv6 } = require("node:net");
+// eslint-disable-next-line @typescript-eslint/no-require-imports
 const { parseArgs } = require("util");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const launchSettings = require("./launch-settings");
@@ -13,6 +15,17 @@ const CLI_OPTIONS = {
   "no-open": { type: "boolean" },
   help: { type: "boolean", short: "h" },
 };
+
+function isEnabled(value) {
+  return typeof value === "string" && TRUE_VALUES.has(value.trim().toLowerCase());
+}
+
+// URL brackets aren't part of the address passed to server.listen().
+function normalizeHostname(hostname) {
+  if (!hostname.startsWith("[") || !hostname.endsWith("]")) return hostname;
+  const address = hostname.slice(1, -1);
+  return isIPv6(address) ? address : hostname;
+}
 
 function normalizePort(value) {
   if (typeof value !== "string" || !/^\d+$/.test(value)) {
@@ -158,8 +171,10 @@ function parseLaunchOptions(args = process.argv.slice(2), env = process.env, sto
 
   return {
     help: false,
+    // The saved value already carries PI_WEB_HOSTNAME and PI_WEB_NO_OPEN:
+    // resolveLaunchSettings() lays readEnvironmentSettings() over the file.
     port: normalizePort(values.port === undefined ? String(stored.port) : values.port),
-    hostname: values.hostname === undefined ? String(stored.hostname) : values.hostname,
+    hostname: normalizeHostname(values.hostname === undefined ? String(stored.hostname) : values.hostname),
     // `--no-open` still turns the browser off for one run, whatever the file says.
     openBrowser: !values["no-open"] && stored.openBrowser !== false,
   };

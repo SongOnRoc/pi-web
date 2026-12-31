@@ -59,6 +59,17 @@ test("mkdir, rename, move and delete inside the project", async () => {
   assert.equal(fs.existsSync(path.join(root, "src")), false);
 });
 
+test("a folder is not deleted when the question was about a file", async () => {
+  // A repository inside the project is one changed path to Git, like a file.
+  const root = fixture();
+  const { status, data } = await call(path.join(root, "src"), "delete", { isDir: false });
+  assert.equal(status, 409);
+  assert.match(data.error, /This is a folder/);
+  assert.equal(fs.readFileSync(path.join(root, "src", "a.txt"), "utf8"), "a");
+  assert.equal((await call(path.join(root, "b.txt"), "delete", { isDir: false })).status, 200);
+  assert.equal((await call(path.join(root, "src"), "delete", { isDir: true })).status, 200);
+});
+
 test("a move never replaces an existing entry", async () => {
   const root = fixture();
   fs.writeFileSync(path.join(root, "src", "b.txt"), "other");
@@ -104,7 +115,7 @@ test("a link is deleted itself, not its target", async () => {
   const root = fixture();
   const outside = fs.mkdtempSync(path.join(base, "outside-"));
   fs.writeFileSync(path.join(outside, "keep.txt"), "keep");
-  fs.symlinkSync(outside, path.join(root, "link"));
+  fs.symlinkSync(outside, path.join(root, "link"), "junction");
   assert.equal((await call(path.join(root, "link"), "delete")).status, 200);
   assert.equal(fs.existsSync(path.join(root, "link")), false);
   assert.equal(fs.readFileSync(path.join(outside, "keep.txt"), "utf8"), "keep");

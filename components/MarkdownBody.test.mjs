@@ -12,8 +12,8 @@ const jiti = createJiti(import.meta.url, {
 const { MarkdownBody } = await jiti.import("./MarkdownBody.tsx");
 const { cacheMermaidSvg, clearMermaidSvgCache, mermaidSvgCacheKey } = await jiti.import("./MermaidBlock.tsx");
 const { loadPrismLanguage } = await jiti.import("@/lib/prism-languages");
-const { loadKatex, normalizeDisplayMath, markdownPreviewRemarkPlugins, markdownPreviewRehypePlugins, markdownRemarkPlugins, markdownRehypePlugins } = await jiti.import("@/lib/markdown");
-await loadKatex();
+const { loadHtmlParser, loadKatex, normalizeDisplayMath, markdownPreviewRemarkPlugins, markdownPreviewRehypePlugins, markdownRemarkPlugins, markdownRehypePlugins } = await jiti.import("@/lib/markdown");
+await Promise.all([loadKatex(), loadHtmlParser()]);
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
 
 function renderMarkdown(markdown, props = {}) {
@@ -330,6 +330,14 @@ test("opens markdown images in the shared image preview", () => {
   assert.match(localHtml, /<img[^>]+alt="chart"/);
   assert.match(remoteHtml, /<button[^>]+aria-label="Preview image: logo"[^>]*>/);
   assert.match(remoteHtml, /<img[^>]+src="https:\/\/example\.com\/logo\.png"/);
+});
+
+test("local media carries the session id so files outside the allowed roots authorize", () => {
+  const sessionId = "01a2c0cd-bc59-7230-88b7-dd75a3f59e93";
+  const html = renderMarkdown("![ide](/tmp/abm-78022-76006-ide/ide-01.png)\n\n![clip](/tmp/abm-78022-76006-ide/clip.mp4)", { sessionId });
+  const sources = [...html.matchAll(/<img[^>]+src="([^"]*)"/g)].map((match) => match[1]);
+  assert.deepEqual(sources, [`/api/files/tmp/abm-78022-76006-ide/ide-01.png?type=read&amp;sessionId=${sessionId}`]);
+  assert.match(html, new RegExp(`<video (?=[^>]*controls="")(?=[^>]*src="/api/files/tmp/abm-78022-76006-ide/clip\\.mp4\\?type=read&amp;sessionId=${sessionId}")[^>]*>`));
 });
 
 test("shows an image at a Windows drive path through the file API (#2159)", () => {

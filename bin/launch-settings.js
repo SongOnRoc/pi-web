@@ -131,6 +131,11 @@ function isHostname(value) {
   const trimmed = value.trim();
   if (trimmed.length === 0 || trimmed.length > 253) return false;
   if (isIP(trimmed) !== 0) return true;
+  // A URL-form IPv6 literal: `[::1]` reaches server.listen() as `::1` after
+  // normalizeHostname() strips the brackets, so it is a hostname here too.
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    return isIP(trimmed.slice(1, -1)) === 6;
+  }
   // `localhost` and ordinary DNS names; a trailing dot is valid but never
   // reaches Next.js usefully, so it is refused with the other odd forms.
   return trimmed.split(".").every((label) => label.length <= 63 && DNS_LABEL.test(label));
